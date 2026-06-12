@@ -1,39 +1,31 @@
 import logging
 import mimetypes
+import os
+import subprocess
 from io import BytesIO
 from pathlib import Path
-
-import fitz
+import fitz  # PyMuPDF
 import pandas as pd
-import textract
-from docx import Document as DocxDocument
 from PIL import Image
-from pypdf import PdfReader
+
+# NEW: Import LlamaParse
+from llama_parse import LlamaParse
 
 logger = logging.getLogger(__name__)
 
+# ADDED: .xlsx to supported extensions
 SUPPORTED_EXTENSIONS = {
-    '.txt',
-    '.md',
-    '.pdf',
-    '.doc',
-    '.docx',
-    '.csv',
-    '.png',
-    '.jpg',
-    '.jpeg',
-    '.webp',
+    '.txt', '.md', '.pdf', '.doc', '.docx',
+    '.csv', '.xlsx', '.png', '.jpg', '.jpeg', '.webp',
 }
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp'}
-
 
 def _image_suffix_from_content_type(content_type: str | None) -> str:
     guessed = mimetypes.guess_extension(content_type or '')
     if guessed in IMAGE_EXTENSIONS:
         return guessed
     return '.png'
-
 
 def _should_keep_extracted_image(image_bytes: bytes, *, min_dimension: int, min_bytes: int) -> bool:
     if not image_bytes or len(image_bytes) < min_bytes:
@@ -44,6 +36,20 @@ def _should_keep_extracted_image(image_bytes: bytes, *, min_dimension: int, min_
             return width >= min_dimension and height >= min_dimension
     except Exception:
         return False
+
+def _extract_doc_with_antiword(doc_path: Path) -> str:
+    """Extracts plain text from legacy .doc files using the lightweight antiword CLI."""
+    try:
+        result = subprocess.run(
+            ["antiword", str(doc_path)],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+        return result.stdout
+    except subprocess.CalledProcessError as exc:
+        logger.error("Antiword extraction failed for %s. Error: %s", doc_path.name, exc.stderr)
+        return ""
 
 def load_document(file_path: Path) -> str:
     ext = file_path.suffix.lower()
@@ -58,33 +64,43 @@ def load_document(file_path: Path) -> str:
         logger.info('Loaded text/markdown chars=%s', len(text))
         return text
 
-    if ext == '.pdf':
-        reader = PdfReader(str(file_path))
-        pages = [page.extract_text() or '' for page in reader.pages]
-        text = '\n'.join(pages)
-        logger.info('Loaded pdf pages=%s chars=%s', len(reader.pages), len(text))
-        return text
+    # THE NEW LLAMAPARSE HANDLER (Handles PDF, DOCX, and XLSX)
+    if ext in {'.pdf', '.docx', '.xlsx'}:
+        try:
+            logger.info(f'Extracting Markdown from {ext} using LlamaParse...')
+            
+            # Ensure your LLAMA_CLOUD_API_KEY is in your environment variables
+            parser = LlamaParse(
+                result_type="markdown",
+                verbose=False,
+                language="en",
+                num_workers=2,
+            )
+            
+            # load_data is synchronous, returning a list of Document objects
+            parsed_docs = parser.load_data(str(file_path))
+            md_text = "\n\n".join([doc.text for doc in parsed_docs])
+            
+            logger.info('LlamaParse completed successfully. chars=%s', len(md_text))
+            return md_text
+        except Exception as exc:
+            logger.error('LlamaParse parsing failed: %s', exc)
+            return ''
 
-    if ext == '.docx':
-        doc = DocxDocument(str(file_path))
-        text = '\n'.join(paragraph.text for paragraph in doc.paragraphs if paragraph.text)
-        logger.info('Loaded docx paragraphs=%s chars=%s', len(doc.paragraphs), len(text))
-        return text
-
+    # LIGHTWEIGHT LEGACY .DOC HANDLING
     if ext == '.doc':
-        raw = textract.process(str(file_path))
-        text = raw.decode('utf-8', errors='ignore')
+        logger.info('Legacy .doc detected. Extracting text via antiword.')
+        text = _extract_doc_with_antiword(file_path)
         logger.info('Loaded doc chars=%s', len(text))
         return text
 
     if ext == '.csv':
         df = pd.read_csv(file_path)
-        text = df.to_csv(index=False)
+        text = df.to_markdown(index=False) # Convert CSV to markdown table directly
         logger.info('Loaded csv rows=%s cols=%s chars=%s', len(df.index), len(df.columns), len(text))
         return text
 
     return ''
-
 
 def extract_document_images(
     file_path: Path,

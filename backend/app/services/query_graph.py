@@ -107,10 +107,9 @@ class QueryGraphService:
     def _route_after_self_eval(self, state: QueryGraphState) -> str:
         if (
             state.get("review_flag")
-            and state.get("retry_count", 0) < 1
+            and state.get("retry_count", 0) <= 1  # Changed to <= 1 to account for the new flow
             and state.get("candidates")
         ):
-            state["retry_count"] = state.get("retry_count", 0) + 1
             return "retrieve"
         return "judge"
 
@@ -162,12 +161,23 @@ class QueryGraphService:
         return state
 
     def _hyde(self, state: QueryGraphState) -> QueryGraphState:
+        # Pull the last few turns of history to give HyDE context
+        history = state.get("history") or []
+        history_text = '\n'.join(
+            f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}"
+            for m in history[-6:] 
+            if m.get('role') in ('user', 'assistant')
+        )
+        context_prefix = f"Recent conversation context:\n{history_text}\n\n" if history_text else ""
+
         response = self.rag._invoke_chat(
             "You are a helpful assistant. Generate a hypothetical ideal answer to the question as if it "
             "came from a highly relevant technical document. Write two to three sentences directly.\n\n"
+            f"{context_prefix}"
             f"Question:\n{state['question']}"
         )
         hyde_answer = str(response.content).strip() or state["question"]
+        
         search_queries = [state["question"], hyde_answer]
         state["hyde_answer"] = hyde_answer
         state["search_queries"] = search_queries
@@ -240,6 +250,22 @@ class QueryGraphService:
 
     def _generate_answer(self, state: QueryGraphState) -> QueryGraphState:
         selected_docs = state.get("selected_docs") or []
+
+        # --- MOVED PRINT BLOCK HERE ---
+        print("\n" + "="*50)
+        print(f"🔍 FINAL CHUNKS SENT TO LLM (Total: {len(selected_docs)})")
+        for i, doc in enumerate(selected_docs, start=1):
+            print(f"\n--- CHUNK {i} ---")
+            print(f"Source: {doc.metadata.get('source', 'unknown')}")
+            print(f"Type: {doc.metadata.get('chunk_type', 'text')}")
+            print(f"Score: {doc.metadata.get('score', 'N/A')}")
+            # Print the raw table if it exists so you can actually see what the LLM sees
+            if doc.metadata.get('chunk_type') == 'table_summary' and doc.metadata.get('raw_table_content'):
+                print(f"Content (Raw Table):\n{doc.metadata.get('raw_table_content')[:500]}... [TRUNCATED]")
+            else:
+                print(f"Content (Text):\n{doc.page_content[:500]}... [TRUNCATED]")
+        print("="*50 + "\n")
+
         answer, sources = self.rag._answer_from_documents(
             state["question"],
             selected_docs,
@@ -282,11 +308,17 @@ class QueryGraphService:
             issues = []
         state["evaluation_scores"] = scores
         overall = scores.get("overall")
+        
         if not (state.get("selected_docs") or []):
             state["review_flag"] = False
         elif overall is not None and overall < 0.7:
             state["review_flag"] = True
             state["review_reason"] = "; ".join(str(item) for item in issues[:3]) or "Low self-evaluation score"
+            
+        # --- NEW CODE: Legally increment the retry count in the node state ---
+        state["retry_count"] = state.get("retry_count", 0) + 1
+        # ---------------------------------------------------------------------
+        
         return state
 
     def _judge(self, state: QueryGraphState) -> QueryGraphState:

@@ -84,7 +84,6 @@ class RagService:
             'model': self.settings.openai_model,
         }
         if not use_default_temperature:
-            # GPT-5 family models reject custom temperature values.
             if model_name.startswith('gpt-5'):
                 logger.info('Skipping custom temperature for GPT-5 model=%s', self.settings.openai_model)
             else:
@@ -99,7 +98,6 @@ class RagService:
             if 'temperature' in msg and 'Only the default (1) value is supported' in msg:
                 logger.warning('Provider rejected custom temperature; retrying with model default temperature')
                 return self.chat_llm_default_temp.invoke(payload)
-        
             raise
 
     def _ensure_collections(self) -> None:
@@ -283,7 +281,6 @@ class RagService:
         return None
 
     def index_chat_turn(self, conversation_id: str, user_id: str, question: str, answer: str, sources: list[str]) -> None:
-        """Embed and store a Q&A turn in the chat history Qdrant collection."""
         text = f'User: {question}\nAssistant: {answer}'
         try:
             vector = self.embedding_model.embed_query(text)
@@ -308,7 +305,6 @@ class RagService:
             logger.warning('Chat turn indexing failed conversation_id=%s error=%s', conversation_id, exc)
 
     def retrieve_chat_history(self, question: str, user_id: str, conversation_id: str | None = None, top_k: int = 3) -> list[dict]:
-        """Retrieve semantically relevant past turns for this user from Qdrant (cross-conversation)."""
         try:
             vector = self.embedding_model.embed_query(question)
             must = [qmodels.FieldCondition(key='user_id', match=qmodels.MatchValue(value=str(user_id)))]
@@ -489,20 +485,30 @@ class RagService:
             metadata['tags'] = self._auto_tags(text, source_name)
 
         docs = []
-        for idx, chunk in enumerate(chunks):
-            heading = self._guess_heading(chunk)
+        for idx, chunk_data in enumerate(chunks):
+            content = chunk_data.get("page_content", "")
+            chunk_type = chunk_data.get("chunk_type", "text")
+            raw_content = chunk_data.get("raw_content", "")
+            
+            # --- NEW LOGIC: Give Qdrant the actual table data! ---
+            if chunk_type == "table_summary" and raw_content:
+                content = f"{content}\n\n{raw_content}"
+            # -----------------------------------------------------
+
+            heading = self._guess_heading(content)
             chunk_meta = {
                 'source': source_name,
                 'normalized_source': self._normalize_source_name(source_name),
                 'type': 'text',
-                'chunk_type': 'text',
+                'chunk_type': chunk_type,
                 'chunk_id': f"{metadata.get('doc_id', file_path.stem)}:{idx}",
                 'heading': heading,
-                'chunk_size_chars': len(chunk),
+                'chunk_size_chars': len(content),
+                'raw_table_content': raw_content,
                 'image_url': None,
                 **metadata,
             }
-            docs.append(Document(page_content=chunk, metadata=chunk_meta))
+            docs.append(Document(page_content=content, metadata=chunk_meta))
 
         extracted_dir = self.settings.upload_dir / '_extracted' / str(metadata.get('doc_id', file_path.stem))
         extracted_images = extract_document_images(
@@ -571,6 +577,8 @@ class RagService:
 
         def _search_text(query: str, query_vector: list[float]) -> list[Document]:
             logger.info('Text retrieval started query="%s"', query[:120])
+            
+            # 1. The full Qdrant search call (NO ELLIPSIS)
             result = self.qdrant_client.search(
                 collection_name=self.settings.qdrant_collection,
                 query_vector=query_vector,
@@ -578,23 +586,37 @@ class RagService:
                 with_payload=True,
                 query_filter=qdrant_filter,
             )
+            
             found: list[Document] = []
             for point in result or []:
                 payload = point.payload or {}
                 metadata = self._payload_metadata(payload)
                 source = self._normalize_source_name(str(self._payload_value(payload, 'source') or 'unknown'))
                 logger.info('Qdrant point score=%s source=%s', point.score, source)
+                
                 if requested_source and not self._source_matches(source, requested_source):
                     continue
+
+                # --- FIX 2: INJECT RAW TABLE FOR RERANKER ---
+                page_content = str(payload.get('page_content', payload.get('text', metadata.get('text', ''))))
+                raw_table = self._payload_value(payload, 'raw_table_content')
+                chunk_type = self._payload_value(payload, 'chunk_type')
+
+                if chunk_type == 'table_summary' and raw_table:
+                    page_content = f"{page_content}\n\n{raw_table}"
+                # ---------------------------------------------
+
                 found.append(
                     Document(
-                        page_content=str(payload.get('page_content', payload.get('text', metadata.get('text', '')))),
+                        page_content=page_content,
                         metadata={
                             'source': source,
                             'type': self._payload_value(payload, 'type'),
                             'score': float(point.score or 0.0),
                             'doc_id': self._payload_value(payload, 'doc_id'),
                             'chunk_id': self._payload_value(payload, 'chunk_id'),
+                            'chunk_type': chunk_type,
+                            'raw_table_content': raw_table,
                             'owner_id': self._payload_value(payload, 'owner_id'),
                             'tenant_id': self._payload_value(payload, 'tenant_id'),
                             'uploaded_at': self._payload_value(payload, 'uploaded_at'),
@@ -626,7 +648,6 @@ class RagService:
 
     def _answer_from_documents(self, question: str, selected_docs: list[Document], history: list[dict] | None = None) -> tuple[str, list[dict]]:
         history = history or []
-        # Preserve summary system message (always first), slice only the rest
         summary_msgs = [m for m in history if m.get('role') == 'system']
         non_system = [m for m in history if m.get('role') != 'system']
         history_text = '\n'.join([
@@ -634,12 +655,18 @@ class RagService:
             for item in summary_msgs + non_system[-12:]
             if item.get('role') in ('user', 'assistant', 'system')
         ])
-        context_text = '\n\n'.join(
-            [
-                f"Source: {doc.metadata.get('source', 'unknown')}\nType: {doc.metadata.get('type', 'text')}\nContent: {doc.page_content}"
-                for doc in selected_docs
-            ]
-        )
+        
+        context_texts = []
+        for doc in selected_docs:
+            if doc.metadata.get('chunk_type') == 'table_summary' and doc.metadata.get('raw_table_content'):
+                content_to_use = doc.metadata['raw_table_content']
+            else:
+                content_to_use = doc.page_content
+                
+            context_texts.append(
+                f"Source: {doc.metadata.get('source', 'unknown')}\nType: {doc.metadata.get('type', 'text')}\nContent: {content_to_use}"
+            )
+        context_text = '\n\n'.join(context_texts)
 
         system_msg = (
             'You are a helpful assistant with access to a document knowledge base. '
@@ -690,12 +717,17 @@ class RagService:
         return self._strip_trailing_sources_block(str(answer.content)), sources
 
     def _answer_from_documents_for_eval(self, question: str, selected_docs: list[Document]) -> str:
-        context_text = '\n\n'.join(
-            [
-                f"Source: {doc.metadata.get('source', 'unknown')}\nContent: {doc.page_content}"
-                for doc in selected_docs
-            ]
-        )
+        context_texts = []
+        for doc in selected_docs:
+            if doc.metadata.get('chunk_type') == 'table_summary' and doc.metadata.get('raw_table_content'):
+                content_to_use = doc.metadata['raw_table_content']
+            else:
+                content_to_use = doc.page_content
+                
+            context_texts.append(
+                f"Source: {doc.metadata.get('source', 'unknown')}\nContent: {content_to_use}"
+            )
+        context_text = '\n\n'.join(context_texts)
 
         system_msg = (
             'You are a precise multimodal RAG assistant that answers questions based strictly on the provided context. '
@@ -798,7 +830,18 @@ class RagService:
         else:
             selected_docs = candidates[: self.settings.rerank_top_k]
             logger.info('Rerank skipped using top docs selected_docs=%s', len(selected_docs))
-
+        # --- INSERT PRINT BLOCK HERE ---
+        print("\n" + "="*50)
+        print(f"🔍 FINAL CHUNKS SENT TO LLM (Total: {len(selected_docs)})")
+        for i, doc in enumerate(selected_docs, start=1):
+            print(f"\n--- CHUNK {i} ---")
+            print(f"Source: {doc.metadata.get('source', 'unknown')}")
+            print(f"Type: {doc.metadata.get('chunk_type', 'text')}")
+            print(f"Score: {doc.metadata.get('score', 'N/A')}")
+            print(f"Content Summary:\n{doc.page_content}")
+            if doc.metadata.get('raw_table_content'):
+                print(f"\n[HIDDEN RAW TABLE INJECTED]:\n{doc.metadata.get('raw_table_content')}")
+        print("="*50 + "\n")
         answer_text, sources = self._answer_from_documents(question, selected_docs, history=history)
         logger.info('Ask pipeline completed sources=%s elapsed_ms=%s', len(sources), int((perf_counter() - ask_start) * 1000))
         return answer_text, sources
@@ -842,14 +885,16 @@ class RagService:
         else:
             file_text = load_document(file_path)
             chunks = chunk_text(file_text, chunk_size=self.settings.chunk_size, overlap=self.settings.chunk_overlap)
-            for idx, chunk in enumerate(chunks[: self.settings.rerank_top_k]):
+            for idx, chunk_data in enumerate(chunks[: self.settings.rerank_top_k]):
                 file_docs.append(
                     Document(
-                        page_content=chunk,
+                        page_content=chunk_data.get("page_content", ""),
                         metadata={
                             'source': source_name,
                             'type': 'ad_hoc_file',
                             'file_type': file_path.suffix.lstrip('.'),
+                            'chunk_type': chunk_data.get('chunk_type', 'text'),
+                            'raw_table_content': chunk_data.get('raw_content', ''),
                             'chunk_id': f'adhoc:{idx}',
                         },
                     )
@@ -886,7 +931,6 @@ class RagService:
         filters: dict | None = None,
         owner_ids: list[str] | None = None,
     ) -> tuple[str, list[dict]]:
-        # Chat upload is ad-hoc only and never indexed into persistent collections.
         if file_path is not None:
             return self.ask_with_file(
                 question=question,
@@ -900,11 +944,9 @@ class RagService:
         return self.ask(question=question, top_k=top_k, history=history, filters=filters, owner_ids=owner_ids)
 
     def delete_by_doc_id(self, doc_id: str) -> int:
-        """Delete all vectors associated with a doc_id from both collections."""
         logger.info('Delete by doc_id started doc_id=%s', doc_id)
         deleted_count = 0
         
-        # Delete from text collection
         try:
             self.qdrant_client.delete(
                 collection_name=self.settings.qdrant_collection,
@@ -923,7 +965,6 @@ class RagService:
         except Exception as exc:
             logger.warning('Failed to delete from text collection doc_id=%s error=%s', doc_id, exc)
         
-        # Delete from image collection
         if self.qdrant_client.collection_exists(self.settings.qdrant_image_collection):
             try:
                 self.qdrant_client.delete(

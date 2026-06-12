@@ -1,31 +1,64 @@
 import logging
-import re
-
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from app.config import get_settings
+from llama_index.core.node_parser import MarkdownElementNodeParser
+from llama_index.llms.openai import OpenAI
+from llama_index.core import Document as LlamaDocument
+from llama_index.core.schema import IndexNode
 
 logger = logging.getLogger(__name__)
 
-
-def _normalize_chunk_text(text: str) -> str:
-    text = re.sub(r'\r\n?', '\n', text or '')
-    text = re.sub(r'[ \t]+', ' ', text)
-    text = re.sub(r'\n{3,}', '\n\n', text)
-    return text.strip()
-
-
-def chunk_text(text: str, chunk_size: int = 500, overlap: int = 100) -> list[str]:
-    clean_text = _normalize_chunk_text(text)
-    if not clean_text:
+def chunk_text(text: str, chunk_size: int = 1500, overlap: int = 200) -> list[dict]:
+    """
+    Chunks structured markdown documents using LlamaIndex's Element Parser.
+    Isolates tables, automatically summarizes them, and returns dicts containing
+    both the semantic summary and the raw layout.
+    """
+    if not text or not text.strip():
         logger.info('Chunking skipped: empty text')
         return []
 
-    logger.info('Chunking started chars=%s chunk_size=%s overlap=%s', len(clean_text), chunk_size, overlap)
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=overlap,
-        separators=['\n# ', '\n## ', '\n### ', '\n\n', '\n- ', '\n* ', '\n', '. ', '; ', ', ', ' ', ''],
+    logger.info('LlamaIndex element chunking started chars=%s', len(text))
+    settings = get_settings()
+    
+    # Configure the LLM strictly for table summarization during chunking
+    llm = OpenAI(
+        model=settings.openai_model,
+        api_key=settings.openai_api_key,
+        api_base=settings.openai_base_url
     )
-    chunks = [_normalize_chunk_text(chunk) for chunk in splitter.split_text(clean_text)]
-    chunks = [chunk for chunk in chunks if len(chunk) >= 80]
-    logger.info('Chunking completed chunks=%s', len(chunks))
+    
+    # The Element Parser automatically splits prose and extracts/summarizes tables
+    node_parser = MarkdownElementNodeParser(
+        llm=llm,
+        num_workers=4,
+    )
+    
+    llama_doc = LlamaDocument(text=text)
+    
+    try:
+        nodes = node_parser.get_nodes_from_documents([llama_doc])
+        base_nodes, objects = node_parser.get_nodes_and_objects(nodes)
+        all_nodes = base_nodes + objects
+    except Exception as exc:
+        logger.warning('Element node parsing failed. Error: %s', exc)
+        return [{"page_content": text[:chunk_size], "chunk_type": "text", "raw_content": ""}]
+
+    chunks = []
+    for node in all_nodes:
+        if isinstance(node, IndexNode):
+            # It's an Object Summary Node (Table/Image)
+            chunks.append({
+                "page_content": node.text, # The summary (for Qdrant semantic search)
+                "chunk_type": "table_summary",
+                "raw_content": node.obj.text if node.obj else "" # The full markdown table
+            })
+        else:
+            # Standard Prose Node
+            chunks.append({
+                "page_content": node.text,
+                "chunk_type": "text",
+                "raw_content": ""
+            })
+
+    logger.info('LlamaIndex element chunking completed chunks=%s', len(chunks))
     return chunks

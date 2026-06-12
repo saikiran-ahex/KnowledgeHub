@@ -12,7 +12,7 @@ qdrant-client==1.15.1
 openai==1.102.0
 cohere==5.18.0
 Pillow==11.3.0
-textract==1.6.5
+# textract==1.6.5
 pypdf==6.0.0
 pymupdf==1.25.5
 python-docx==1.2.0
@@ -23,3 +23,9 @@ psycopg[binary]==3.2.9
 redis==5.2.1
 ragas==0.3.9
 datasets==4.0.0
+pymupdf
+# requests
+# pymupdf4llm>=0.0.4
+llama-index-core
+llama-index-llms-openai
+llama-parse
